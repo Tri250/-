@@ -151,12 +151,12 @@ class BatteryRepository(private val context: Context) {
             else -> -400f to true           // 亮屏放电典型电流
         }
 
-        // 优先级：手动设置 > sysfs 节点 > 在线机型库（用户配置了地址才启用）> 内置机型库
+        // 优先级：手动设置 > sysfs 节点 > 在线机型库（默认启用仓库托管源，可自定义/停用）> 内置机型库
         val manualDesign = settings.manualDesignCapacityMah()
         val resolvedDesign: Pair<Float, String>? = when {
             manualDesign != null -> manualDesign to "手动"
             raw.designCapacityMah != null -> raw.designCapacityMah to "系统节点"
-            else -> DesignCapacityResolver.resolve(context, allowRemote, settings.remoteModelDbUrl())
+            else -> DesignCapacityResolver.resolve(context, allowRemote, settings.remoteModelDbUrls())
         }
 
         return BatterySample(

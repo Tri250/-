@@ -190,8 +190,9 @@ fun AboutScreen(onBack: () -> Unit, onOpenLogs: () -> Unit = {}) {
     // 右侧值胶囊的实测尺寸：作为下拉「收起态」的起点，面板从这颗胶囊长开
     var sourceChipSize by remember { mutableStateOf(IntSize.Zero) }
     var materialChipSize by remember { mutableStateOf(IntSize.Zero) }
-    // 在线机型库地址：内置库查不到的机型从网络机型库补充（null = 关闭）
-    var remoteDbUrl by remember { mutableStateOf(settings.remoteModelDbUrl()) }
+    // 在线机型库：默认用仓库托管源（多镜像回退），可自定义地址或停用
+    var remoteDbDisabled by remember { mutableStateOf(settings.isRemoteModelDbDisabled()) }
+    var remoteDbCustomUrl by remember { mutableStateOf(settings.remoteModelDbUrl()) }
     var showRemoteDbDialog by remember { mutableStateOf(false) }
     // 胶囊文案的进出场过渡（NexioSchedule 同款）：面板自己会画一份「钉在锚点角」的文案，
     // 页面这份要在展开时**迅速淡出到 0 并伴随轻微模糊**（见各胶囊 graphicsLayer）——
@@ -637,10 +638,10 @@ fun AboutScreen(onBack: () -> Unit, onOpenLogs: () -> Unit = {}) {
                             color = colors.onSurfaceContainer,
                         )
                         NexioText(
-                            text = if (remoteDbUrl != null) {
-                                "内置库查不到的机型从网络机型库补充"
-                            } else {
-                                "内置库查不到的机型无兜底，可配置网络机型库"
+                            text = when {
+                                remoteDbDisabled -> "已停用，仅用系统节点/内置库/手动值"
+                                remoteDbCustomUrl != null -> "自定义网络机型库，内置库查不到时兜底"
+                                else -> "默认启用仓库托管机型库，内置库查不到时自动联网补充"
                             },
                             fontSize = 12.sp,
                             lineHeight = 17.sp,
@@ -649,7 +650,11 @@ fun AboutScreen(onBack: () -> Unit, onOpenLogs: () -> Unit = {}) {
                     }
                     Spacer(Modifier.width(12.dp))
                     NexioText(
-                        text = if (remoteDbUrl != null) "已启用" else "关闭",
+                        text = when {
+                            remoteDbDisabled -> "已停用"
+                            remoteDbCustomUrl != null -> "自定义"
+                            else -> "默认源"
+                        },
                         fontSize = 14.sp,
                         color = colors.onSurfaceVariantSummary,
                     )
@@ -827,15 +832,18 @@ fun AboutScreen(onBack: () -> Unit, onOpenLogs: () -> Unit = {}) {
         // 在线机型库配置弹窗（面板玻璃同更新结果弹窗）
         RemoteModelDbDialog(
             show = showRemoteDbDialog,
-            currentUrl = remoteDbUrl,
+            customUrl = remoteDbCustomUrl,
+            disabled = remoteDbDisabled,
             currentDesign = capacityText(designSample.designCapacityMah) +
                 designSourceSuffix(designSample.designSource),
             backdrop = backdrop,
-            onSet = { url ->
-                settings.setRemoteModelDbUrl(url)
-                remoteDbUrl = settings.remoteModelDbUrl()
+            onConfirm = { custom, disabled ->
+                settings.setRemoteModelDbUrl(custom)
+                settings.setRemoteModelDbDisabled(disabled)
+                remoteDbCustomUrl = settings.remoteModelDbUrl()
+                remoteDbDisabled = settings.isRemoteModelDbDisabled()
                 showRemoteDbDialog = false
-                // 地址变化会让 Resolver 作废旧结果重新解析；首页采样流（1 秒/次）会先联网
+                // 配置变化会让 Resolver 作废旧结果重新解析；首页采样流（1 秒/次）会先联网
                 // 拉到机型库并缓存，这里稍等一拍再刷新本页的「当前设计容量」展示
                 scope.launch {
                     delay(1500)
@@ -1095,16 +1103,18 @@ private fun formatSize(bytes: Long): String = when {
 }
 
 /**
- * 在线机型库配置弹窗：填一个返回内置库同格式 JSON 的 URL 即启用，
- * 清空并确定即停用。保存后 Resolver 会在下一次采样（1 秒内）按新地址重新解析。
+ * 在线机型库配置弹窗：默认走仓库托管源（多镜像回退），填自定义 URL 覆盖默认源，
+ * 清空并确定即恢复默认，「停用」关闭联网机型库。保存后 Resolver 会在下一次
+ * 采样（1 秒内）按新配置重新解析。
  */
 @Composable
 private fun RemoteModelDbDialog(
     show: Boolean,
-    currentUrl: String?,
+    customUrl: String?,
+    disabled: Boolean,
     currentDesign: String,
     backdrop: GlassBackdrop?,
-    onSet: (String?) -> Unit,
+    onConfirm: (customUrl: String?, disabled: Boolean) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val colors = NexioTheme.colorScheme
@@ -1113,8 +1123,13 @@ private fun RemoteModelDbDialog(
         show = show,
         title = "机型库在线更新",
         summary = "内置机型库查不到当前机型时，从网络机型库查官方标称容量（参考值）。\n" +
-            "填入返回与内置库同格式 JSON 的 URL：[{\"keys\":[\"机型名\"],\"capacity\":5000}]\n" +
-            "清空并确定即停用。当前设计容量：$currentDesign",
+            when {
+                disabled -> "当前：已停用"
+                customUrl != null -> "当前：自定义机型库"
+                else -> "当前：默认在线库（仓库托管，多镜像回退）"
+            } +
+            "\n当前设计容量：$currentDesign\n" +
+            "自定义格式：[{\"keys\":[\"机型名\"],\"capacity\":5000}]；清空并确定恢复默认",
         liquidGlassBackdrop = backdrop,
         onDismissRequest = onDismiss,
         renderInRootScaffold = true,
@@ -1122,7 +1137,7 @@ private fun RemoteModelDbDialog(
         // 必须把整个 TextFieldValue（含 selection / composition）存在状态里：
         // 每帧 new 一个只有 text 的值会把光标拽回末尾、清掉输入法组合区（倒着输入）
         var field by remember(show) {
-            mutableStateOf(TextFieldValue(currentUrl.orEmpty()))
+            mutableStateOf(TextFieldValue(customUrl.orEmpty()))
         }
         TextField(
             value = field,
@@ -1131,7 +1146,7 @@ private fun RemoteModelDbDialog(
                     field = value
                 }
             },
-            label = "机型库 JSON 地址（https://…，留空停用）",
+            label = "自定义机型库 JSON 地址（留空恢复默认）",
             singleLine = true,
             colors = TextFieldDefaults.textFieldColors(
                 backgroundColor = colors.secondaryContainer,
@@ -1155,11 +1170,17 @@ private fun RemoteModelDbDialog(
             horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (!currentUrl.isNullOrBlank()) {
+            if (!disabled) {
                 FlatTextButton(
                     text = "停用",
                     modifier = Modifier.weight(1f),
-                    onClick = { onSet(null) },
+                    onClick = { onConfirm(null, true) },
+                )
+            } else {
+                FlatTextButton(
+                    text = "恢复默认",
+                    modifier = Modifier.weight(1f),
+                    onClick = { onConfirm(null, false) },
                 )
             }
             FlatTextButton(
@@ -1171,10 +1192,13 @@ private fun RemoteModelDbDialog(
                 text = "确定",
                 modifier = Modifier.weight(1f),
                 colors = ButtonDefaults.textButtonColorsPrimary(),
+                // 自定义地址必须是合法 URL；空 = 恢复默认在线库
                 enabled = field.text.isBlank() ||
                     field.text.startsWith("http://") ||
                     field.text.startsWith("https://"),
-                onClick = { onSet(field.text.trim().takeIf { it.isNotBlank() }) },
+                onClick = {
+                    onConfirm(field.text.trim().takeIf { it.isNotBlank() }, false)
+                },
             )
         }
     }

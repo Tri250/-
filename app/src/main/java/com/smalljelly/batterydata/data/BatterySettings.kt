@@ -53,9 +53,33 @@ class BatterySettings(context: Context) {
         prefs.edit().putBoolean(KEY_ISLAND_ENABLED, enabled).apply()
     }
 
-    /** 在线机型库地址（返回与内置 battery_models.json 同格式 JSON 的 URL）；null = 关闭，只用内置库 */
+    /**
+     * 默认在线机型库：仓库托管的 update/battery_models.json（与内置库同格式），
+     * 三个镜像按顺序回退——前两个是 GitHub raw 的国内反代（实时），jsDelivr 有 12h 缓存但更稳。
+     */
+    private val DEFAULT_REMOTE_DB_URLS = listOf(
+        "https://ghfast.top/https://raw.githubusercontent.com/Tri250/-/main/update/battery_models.json",
+        "https://gh-proxy.com/https://raw.githubusercontent.com/Tri250/-/main/update/battery_models.json",
+        "https://cdn.jsdelivr.net/gh/Tri250/-@main/update/battery_models.json",
+    )
+
+    /** 自定义在线机型库地址（未设置返回 null，走默认源） */
     fun remoteModelDbUrl(): String? =
         prefs.getString(KEY_REMOTE_MODEL_DB_URL, null)?.takeIf { it.isNotBlank() }
+
+    /** 在线机型库是否被用户停用（只用系统节点 / 内置库 / 手动值） */
+    fun isRemoteModelDbDisabled(): Boolean =
+        prefs.getBoolean(KEY_REMOTE_MODEL_DB_DISABLED, false)
+
+    /** 实际生效的在线库地址列表：自定义 > 默认源；停用返回空 */
+    fun remoteModelDbUrls(): List<String> = when {
+        isRemoteModelDbDisabled() -> emptyList()
+        remoteModelDbUrl() != null -> listOfNotNull(remoteModelDbUrl())
+        else -> DEFAULT_REMOTE_DB_URLS
+    }
+
+    fun isUsingDefaultRemoteDb(): Boolean =
+        !isRemoteModelDbDisabled() && remoteModelDbUrl() == null
 
     fun setRemoteModelDbUrl(url: String?) {
         prefs.edit().apply {
@@ -67,6 +91,10 @@ class BatterySettings(context: Context) {
         }.apply()
     }
 
+    fun setRemoteModelDbDisabled(disabled: Boolean) {
+        prefs.edit().putBoolean(KEY_REMOTE_MODEL_DB_DISABLED, disabled).apply()
+    }
+
     private companion object {
         const val PREFS_NAME = "battery_settings"
         const val KEY_MANUAL_DESIGN_MAH = "manual_design_capacity_mah"
@@ -75,5 +103,6 @@ class BatterySettings(context: Context) {
         const val KEY_MATERIAL_LEVEL = "material_level"
         const val KEY_ISLAND_ENABLED = "island_enabled"
         const val KEY_REMOTE_MODEL_DB_URL = "remote_model_db_url"
+        const val KEY_REMOTE_MODEL_DB_DISABLED = "remote_model_db_disabled"
     }
 }

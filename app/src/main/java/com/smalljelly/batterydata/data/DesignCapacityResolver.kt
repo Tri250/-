@@ -32,26 +32,27 @@ object DesignCapacityResolver {
     @Volatile
     private var identifiersCache: List<String>? = null
 
-    /** 上一次解析时用的在线机型库地址：地址变了（用户配置/停用）就作废旧结果重新解析 */
+    /** 上一次解析时用的在线库地址列表（序列化成一行做比较）：配置变了（默认源↔自定义↔停用）就作废旧结果重新解析 */
     @Volatile
-    private var lastRemoteUrl: String? = null
+    private var lastRemoteKey: String = ""
 
     @Synchronized
     fun resolve(
         context: Context,
         allowRemote: Boolean,
-        remoteUrl: String? = null,
+        remoteUrls: List<String> = emptyList(),
     ): Pair<Float, String>? {
         // 在线机型库地址被配置 / 修改 / 停用：作废旧结果与缓存标记，按新配置重来
-        if (remoteUrl != lastRemoteUrl) {
-            lastRemoteUrl = remoteUrl
+        val remoteKey = remoteUrls.joinToString("\n")
+        if (remoteKey != lastRemoteKey) {
+            lastRemoteKey = remoteKey
             cached = null
             missCached = false
         }
         cached?.let { return it }
         if (missCached) return null
         val identifiers = identifiersCache ?: deviceIdentifiers().also { identifiersCache = it }
-        val result = fromModelDb(context, allowRemote, identifiers, remoteUrl)
+        val result = fromModelDb(context, allowRemote, identifiers, remoteUrls)
         if (result != null) cached = result else missCached = true
         return result
     }
@@ -106,10 +107,10 @@ object DesignCapacityResolver {
         context: Context,
         allowRemote: Boolean,
         identifiers: List<String>,
-        remoteUrl: String?,
+        remoteUrls: List<String>,
     ): Pair<Float, String>? {
-        if (allowRemote && !remoteUrl.isNullOrBlank()) {
-            loadRemote(context, remoteUrl)?.let { entries ->
+        if (allowRemote && remoteUrls.isNotEmpty()) {
+            loadRemote(context, remoteUrls)?.let { entries ->
                 longestMatch(entries, identifiers)?.let { return it to "网络机型库" }
             }
         }
@@ -164,31 +165,37 @@ object DesignCapacityResolver {
     }.map(::parse).getOrDefault(emptyList())
 
     /**
-     * 读缓存的在线库；缓存与 URL 绑定（换了地址就重新下载）。没有缓存时联网下载一次并落盘。
-     * 只在采样线程（Dispatchers.IO）调用，阻塞式请求不影响 UI。
+     * 读缓存的在线库；缓存与地址列表绑定（改了列表就重新下载）。
+     * 镜像按顺序回退，第一个成功的为准并落盘。只在采样线程（Dispatchers.IO）调用，
+     * 阻塞式请求不影响 UI。
      */
-    private fun loadRemote(context: Context, url: String): List<ModelEntry>? {
+    private fun loadRemote(context: Context, urls: List<String>): List<ModelEntry>? {
         val prefs = context.getSharedPreferences(CACHE_PREFS, Context.MODE_PRIVATE)
         val cache = File(context.filesDir, CACHE_FILE)
-        if (cache.exists() && prefs.getString(KEY_CACHE_URL, null) == url) {
+        val key = urls.joinToString("\n")
+        if (cache.exists() && prefs.getString(KEY_CACHE_URL, null) == key) {
             runCatching { return parse(cache.readText()) }
         }
-        return runCatching {
-            val connection = URL(url).openConnection() as HttpURLConnection
-            connection.connectTimeout = 5_000
-            connection.readTimeout = 5_000
-            connection.setRequestProperty("User-Agent", "battery-data-app")
-            val text = connection.inputStream.bufferedReader().use { it.readText() }
-            val entries = parse(text)
-            if (entries.isNotEmpty()) {
-                runCatching {
-                    cache.writeText(text)
-                    prefs.edit().putString(KEY_CACHE_URL, url).apply()
+        for (url in urls) {
+            val entries = runCatching {
+                val connection = URL(url).openConnection() as HttpURLConnection
+                connection.connectTimeout = 5_000
+                connection.readTimeout = 5_000
+                connection.setRequestProperty("User-Agent", "battery-data-app")
+                val text = connection.inputStream.bufferedReader().use { it.readText() }
+                val parsed = parse(text)
+                if (parsed.isNotEmpty()) {
+                    runCatching {
+                        cache.writeText(text)
+                        prefs.edit().putString(KEY_CACHE_URL, key).apply()
+                    }
                 }
-            }
-            connection.disconnect()
-            entries.ifEmpty { null }
-        }.getOrNull()
+                connection.disconnect()
+                parsed.ifEmpty { null }
+            }.getOrNull()
+            if (entries != null) return entries
+        }
+        return null
     }
 
     private data class ModelEntry(val keys: List<String>, val capacity: Float)
