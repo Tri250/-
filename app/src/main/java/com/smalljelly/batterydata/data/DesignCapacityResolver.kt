@@ -8,15 +8,12 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 /**
- * 设计容量解析：系统 sysfs 节点 → 内置机型库 → 在线机型库（可配置）。
+ * 设计容量解析：系统 sysfs 节点 → 内置机型库 → 在线机型库（可在「关于」里配置地址）。
  *
  * Android 没有公开的设计容量 API，很多厂商（尤其小米）不暴露 CHARGE_FULL_DESIGN 节点，
  * 这时按机型名从机型库里查官方标称容量作为参考值。
  */
 object DesignCapacityResolver {
-
-    /** 在线机型库地址：填入返回内置库同格式 JSON 的 URL 即可启用联网更新；留空表示关闭。 */
-    const val REMOTE_URL = ""
 
     private const val ASSET_FILE = "battery_models.json"
     private const val CACHE_FILE = "remote_battery_models.json"
@@ -35,12 +32,26 @@ object DesignCapacityResolver {
     @Volatile
     private var identifiersCache: List<String>? = null
 
+    /** 上一次解析时用的在线机型库地址：地址变了（用户配置/停用）就作废旧结果重新解析 */
+    @Volatile
+    private var lastRemoteUrl: String? = null
+
     @Synchronized
-    fun resolve(context: Context, allowRemote: Boolean): Pair<Float, String>? {
+    fun resolve(
+        context: Context,
+        allowRemote: Boolean,
+        remoteUrl: String? = null,
+    ): Pair<Float, String>? {
+        // 在线机型库地址被配置 / 修改 / 停用：作废旧结果与缓存标记，按新配置重来
+        if (remoteUrl != lastRemoteUrl) {
+            lastRemoteUrl = remoteUrl
+            cached = null
+            missCached = false
+        }
         cached?.let { return it }
         if (missCached) return null
         val identifiers = identifiersCache ?: deviceIdentifiers().also { identifiersCache = it }
-        val result = fromModelDb(context, allowRemote, identifiers)
+        val result = fromModelDb(context, allowRemote, identifiers, remoteUrl)
         if (result != null) cached = result else missCached = true
         return result
     }
@@ -95,10 +106,12 @@ object DesignCapacityResolver {
         context: Context,
         allowRemote: Boolean,
         identifiers: List<String>,
+        remoteUrl: String?,
     ): Pair<Float, String>? {
-        val remoteEntries = if (allowRemote) loadRemote(context) else null
-        remoteEntries?.let { entries ->
-            longestMatch(entries, identifiers)?.let { return it to "网络机型库" }
+        if (allowRemote && !remoteUrl.isNullOrBlank()) {
+            loadRemote(context, remoteUrl)?.let { entries ->
+                longestMatch(entries, identifiers)?.let { return it to "网络机型库" }
+            }
         }
         val bundledEntries = loadBundled(context)
         longestMatch(bundledEntries, identifiers)?.let { return it to "机型库" }
@@ -150,22 +163,28 @@ object DesignCapacityResolver {
         context.assets.open(ASSET_FILE).bufferedReader().use { it.readText() }
     }.map(::parse).getOrDefault(emptyList())
 
-    /** 读缓存的在线库；没有缓存且填了 REMOTE_URL 时联网下载一次并落盘。 */
-    private fun loadRemote(context: Context): List<ModelEntry>? {
+    /**
+     * 读缓存的在线库；缓存与 URL 绑定（换了地址就重新下载）。没有缓存时联网下载一次并落盘。
+     * 只在采样线程（Dispatchers.IO）调用，阻塞式请求不影响 UI。
+     */
+    private fun loadRemote(context: Context, url: String): List<ModelEntry>? {
+        val prefs = context.getSharedPreferences(CACHE_PREFS, Context.MODE_PRIVATE)
         val cache = File(context.filesDir, CACHE_FILE)
-        if (cache.exists()) {
+        if (cache.exists() && prefs.getString(KEY_CACHE_URL, null) == url) {
             runCatching { return parse(cache.readText()) }
         }
-        if (REMOTE_URL.isBlank()) return null
         return runCatching {
-            val connection = URL(REMOTE_URL).openConnection() as HttpURLConnection
+            val connection = URL(url).openConnection() as HttpURLConnection
             connection.connectTimeout = 5_000
             connection.readTimeout = 5_000
             connection.setRequestProperty("User-Agent", "battery-data-app")
             val text = connection.inputStream.bufferedReader().use { it.readText() }
             val entries = parse(text)
             if (entries.isNotEmpty()) {
-                runCatching { cache.writeText(text) }
+                runCatching {
+                    cache.writeText(text)
+                    prefs.edit().putString(KEY_CACHE_URL, url).apply()
+                }
             }
             connection.disconnect()
             entries.ifEmpty { null }
@@ -173,4 +192,7 @@ object DesignCapacityResolver {
     }
 
     private data class ModelEntry(val keys: List<String>, val capacity: Float)
+
+    private const val CACHE_PREFS = "battery_model_db"
+    private const val KEY_CACHE_URL = "cache_url"
 }

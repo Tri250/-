@@ -245,6 +245,9 @@ object ChargeRecorder {
         active.measureFromLevel = carry?.level ?: sample.level
         active.measureCounterStart = carry?.counterMah ?: sample.chargeCounterMah
         active.measureStartedAt = carry?.startedAt ?: now
+        // 测量起点的未取整电量（45.3%）：反推满电容量用它可以消除整数电量的量化跳动；
+        // carry 里存过就优先用 carry 的（同一段累计测量的起点必须一致）
+        active.measureFromLevelRaw = carry?.levelRaw ?: sample.rawLevelPercent
         session = active
         lastAcceptedAt = now
         persistTicks = 0
@@ -260,6 +263,7 @@ object ChargeRecorder {
 
     private fun accumulate(active: Session, sample: BatterySample, now: Long) {
         active.level = sample.level
+        sample.rawLevelPercent?.let { active.lastRawLevel = it }
         sample.chargeCounterMah?.let { active.counterEnd = it }
         sample.designCapacityMah?.let { active.designMah = it }
 
@@ -312,17 +316,18 @@ object ChargeRecorder {
         if (active == null || !save) return
 
         val to = maxOf(active.level, lastSample?.level ?: 0)
+        val toRaw = lastSample?.rawLevelPercent ?: active.lastRawLevel
         val minutes = ((now - active.startAt) / 60_000L).toInt()
         // 插上又立刻拔掉这种没有意义的片段直接丢掉
         if (minutes < 1 && to - active.fromLevel < 1) return
 
-        val measured = measureFullCapacity(active, to)
+        val measured = measureFullCapacity(active, to, toRaw)
         val design = active.designMah
         val health = measured?.let { full ->
             design?.takeIf { it > 100f }?.let { (full / it * 100f).takeIf { v -> v in 40f..105f } }
         }
         // 这次没测出来（涨幅不够门槛 / 库仑计没动）：把测量起点留到下次，接着累计
-        if (measured == null) carryOver(active, to, now) else clearCarry()
+        if (measured == null) carryOver(active, to, toRaw, now) else clearCarry()
 
         val record = ChargeRecord(
             id = active.startAt,
@@ -348,16 +353,23 @@ object ChargeRecorder {
     }
 
     /**
-     * ΔQ ÷ ΔSoC：这段时间充进去的电量换算成满电容量（要求电量至少涨 15% 才够准）。
+     * ΔQ ÷ ΔSoC：这段时间充进去的电量换算成满电容量。
      *
-     * 分母是整数百分比，涨得越少误差越大（涨 2% 时误差能到 ±25%），所以门槛不能降。
+     * ΔSoC 优先用未取整电量（78.4）：它与库仑计同步连续，消除了整数百分比每跨 1%
+     * 带来的 ±1.3% 跳动，门槛可以放宽到 10%；节点不开放的机型拿不到未取整值，
+     * 退回整数百分比并维持 15% 的老门槛。涨得越少误差越大，门槛不能无限降。
      * 涨不够的那部分不会白充：起点会被 [carryOver] 留下来，下一次充电接着累计。
      */
-    private fun measureFullCapacity(active: Session, toLevel: Int): Float? {
+    private fun measureFullCapacity(active: Session, toLevel: Int, toLevelRaw: Float?): Float? {
         val start = active.measureCounterStart ?: return null
         val end = active.counterEnd ?: return null
-        val deltaSoc = (toLevel - active.measureFromLevel) / 100f
-        if (deltaSoc < 0.15f) return null
+        val fromRaw = active.measureFromLevelRaw
+        val (deltaSoc, threshold) = if (fromRaw != null && toLevelRaw != null) {
+            ((toLevelRaw - fromRaw) / 100f) to 0.10f
+        } else {
+            ((toLevel - active.measureFromLevel) / 100f) to 0.15f
+        }
+        if (deltaSoc < threshold) return null
         val deltaQ = end - start
         if (deltaQ <= 0f) return null
         return (deltaQ / deltaSoc).takeIf { it in 800f..20_000f }
@@ -369,6 +381,8 @@ object ChargeRecorder {
     private data class Carry(
         /** 起点电量（%） */
         val level: Int,
+        /** 起点时的未取整电量（%），节点不开放的机型为 null */
+        val levelRaw: Float?,
         /** 起点时的库仑计读数（mAh） */
         val counterMah: Float,
         /** 起点的墙钟时间 */
@@ -386,7 +400,14 @@ object ChargeRecorder {
     private fun validCarry(carry: Carry, sample: BatterySample): Boolean {
         val counter = sample.chargeCounterMah ?: return false
         if (counter < carry.counterMah) return false
-        if (sample.level <= carry.level) return false
+        // 电量确实涨了：有未取整值用未取整值比（45.9%→46.4% 整数电量看不出涨），
+        // 没有才退回整数电量
+        val rose = if (carry.levelRaw != null && sample.rawLevelPercent != null) {
+            sample.rawLevelPercent > carry.levelRaw
+        } else {
+            sample.level > carry.level
+        }
+        if (!rose) return false
         val now = System.currentTimeMillis()
         if (now - carry.savedAt > CARRY_MAX_AGE_MS) return false
         // 重启后 elapsedRealtime 会倒退，说明库仑计被清零过，接上去会算出假容量
@@ -394,13 +415,16 @@ object ChargeRecorder {
         return true
     }
 
-    private fun carryOver(active: Session, toLevel: Int, now: Long) {
+    private fun carryOver(active: Session, toLevel: Int, toLevelRaw: Float?, now: Long) {
         val ctx = appContext ?: return
         val counterStart = active.measureCounterStart ?: return
-        // 连电量都没动，没有可累计的东西
-        if (toLevel <= active.measureFromLevel) return
+        // 连电量都没动，没有可累计的东西（整数电量与未取整电量任一涨了都算动过）
+        val fromRaw = active.measureFromLevelRaw
+        val roseRaw = fromRaw != null && toLevelRaw != null && toLevelRaw > fromRaw
+        if (toLevel <= active.measureFromLevel && !roseRaw) return
         val json = JSONObject().apply {
             put("level", active.measureFromLevel)
+            active.measureFromLevelRaw?.let { put("levelRaw", it.toDouble()) }
             put("counter", counterStart.toDouble())
             put("startedAt", active.measureStartedAt)
             put("savedAt", now)
@@ -419,6 +443,7 @@ object ChargeRecorder {
         val json = runCatching { JSONObject(raw) }.getOrNull() ?: return null
         return Carry(
             level = json.optInt("level"),
+            levelRaw = if (json.has("levelRaw")) json.optDouble("levelRaw").toFloat() else null,
             counterMah = json.optDouble("counter").toFloat(),
             startedAt = json.optLong("startedAt"),
             savedAt = json.optLong("savedAt"),
@@ -478,6 +503,7 @@ object ChargeRecorder {
                 active.counterEnd?.let { json.put("counterEnd", it.toDouble()) }
                 active.designMah?.let { json.put("design", it.toDouble()) }
                 json.put("measureFrom", active.measureFromLevel)
+                active.measureFromLevelRaw?.let { json.put("measureFromRaw", it.toDouble()) }
                 active.measureCounterStart?.let { json.put("measureStart", it.toDouble()) }
                 json.put("measureAt", active.measureStartedAt)
                 json.put("power", active.power.toJsonArray())
@@ -529,6 +555,8 @@ object ChargeRecorder {
                 active.designMah =
                     if (json.has("design")) json.optDouble("design").toFloat() else null
                 active.measureFromLevel = json.optInt("measureFrom", active.fromLevel)
+                active.measureFromLevelRaw =
+                    if (json.has("measureFromRaw")) json.optDouble("measureFromRaw").toFloat() else null
                 active.measureCounterStart = if (json.has("measureStart")) {
                     json.optDouble("measureStart").toFloat()
                 } else {
@@ -596,6 +624,12 @@ object ChargeRecorder {
         var measureFromLevel: Int = fromLevel
         var measureCounterStart: Float? = null
         var measureStartedAt: Long = startAt
+
+        /** 测量起点的未取整电量（45.3%）：反推满电容量用它消除整数电量的量化跳动 */
+        var measureFromLevelRaw: Float? = null
+
+        /** 最近一次采样的未取整电量，结算时作为 ΔSoC 的终点 */
+        var lastRawLevel: Float? = null
         var lastPowerW: Float? = null
         var lastCurrentMa: Float? = null
         var lastVoltageV: Float? = null

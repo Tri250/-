@@ -495,6 +495,7 @@ private fun HomeScreen(
     val repository = remember { BatteryRepository(context.applicationContext) }
     val settings = remember { BatterySettings(context.applicationContext) }
     var sample by remember { mutableStateOf(repository.snapshot()) }
+    val powerHistory = remember { mutableStateListOf<Float>() }
     val currentHistory = remember { mutableStateListOf<Float>() }
     val voltageHistory = remember { mutableStateListOf<Float>() }
     // 亮屏状态下的放电电流样本（时间戳 + mA）。只这一个池子用来估「可亮屏时长」：
@@ -507,6 +508,7 @@ private fun HomeScreen(
     LaunchedEffect(Unit) {
         repository.stream(REFRESH_INTERVAL_MS).collect { latest ->
             sample = latest
+            latest.powerW?.let { powerHistory.append(it) }
             latest.currentMa?.let { currentHistory.append(it) }
             if (latest.voltageMv > 0) voltageHistory.append(latest.voltageMv / 1_000f)
             // 放电 + 屏幕亮着 才算有效样本（充电时的负电流、待机时的低电流都不能用）
@@ -585,6 +587,7 @@ private fun HomeScreen(
             BatteryHealthCard(sample = sample)
             Spacer(Modifier.height(12.dp))
             LiveChartCard(
+                powerHistory = powerHistory,
                 currentHistory = currentHistory,
                 voltageHistory = voltageHistory,
                 intervalMs = REFRESH_INTERVAL_MS,

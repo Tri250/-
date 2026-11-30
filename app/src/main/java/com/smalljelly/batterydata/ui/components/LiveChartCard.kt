@@ -33,6 +33,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.smalljelly.batterydata.ui.theme.BatteryGreen
 import com.smalljelly.batterydata.ui.theme.ChartBlue
 import com.haooz.nexioui.card.Card
 import com.haooz.nexioui.text.NexioText
@@ -42,6 +43,7 @@ import kotlin.math.ceil
 import kotlin.math.floor
 
 enum class ChartMetric(val label: String, val unit: String) {
+    POWER("功率", "W"),
     CURRENT("电流", "mA"),
     VOLTAGE("电压", "V"),
 }
@@ -49,19 +51,20 @@ enum class ChartMetric(val label: String, val unit: String) {
 private const val WINDOW = 60
 
 /**
- * 最近 60 个采样点的电流 / 电压曲线，样式参考系统设置里的耗电曲线。
+ * 最近 60 个采样点的功率 / 电流 / 电压曲线，样式参考系统设置里的耗电曲线。
  *
  * @param intervalMs 采样间隔，用于横轴时间标注。
  */
 @Composable
 fun LiveChartCard(
+    powerHistory: List<Float>,
     currentHistory: List<Float>,
     voltageHistory: List<Float>,
     intervalMs: Long = 30_000L,
     modifier: Modifier = Modifier,
 ) {
     val colors = NexioTheme.colorScheme
-    var metric by remember { mutableStateOf(ChartMetric.CURRENT) }
+    var metric by remember { mutableStateOf(ChartMetric.POWER) }
 
     Card(
         modifier = modifier.fillMaxWidth(),
@@ -87,7 +90,16 @@ fun LiveChartCard(
 
         Spacer(Modifier.height(14.dp))
 
-        val values = if (metric == ChartMetric.CURRENT) currentHistory else voltageHistory
+        val values = when (metric) {
+            ChartMetric.POWER -> powerHistory
+            ChartMetric.CURRENT -> currentHistory
+            ChartMetric.VOLTAGE -> voltageHistory
+        }
+        val accent = when (metric) {
+            ChartMetric.POWER -> BatteryGreen
+            ChartMetric.CURRENT -> ChartBlue
+            ChartMetric.VOLTAGE -> Color(0xFFFFA51F)
+        }
         val latest = values.lastOrNull()
 
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -95,11 +107,15 @@ fun LiveChartCard(
                 Modifier
                     .size(6.dp)
                     .clip(CircleShape)
-                    .background(if (metric == ChartMetric.CURRENT) ChartBlue else Color(0xFFFFA51F)),
+                    .background(accent),
             )
             Spacer(Modifier.width(6.dp))
             NexioText(
-                text = if (metric == ChartMetric.CURRENT) "充放电电流" else "电池电压",
+                text = when (metric) {
+                    ChartMetric.POWER -> "充放电功率"
+                    ChartMetric.CURRENT -> "充放电电流"
+                    ChartMetric.VOLTAGE -> "电池电压"
+                },
                 fontSize = 12.sp,
                 color = colors.onSurfaceVariantSummary,
             )
@@ -116,7 +132,7 @@ fun LiveChartCard(
         MetricChart(
             values = values,
             metric = metric,
-            accent = if (metric == ChartMetric.CURRENT) ChartBlue else Color(0xFFFFA51F),
+            accent = accent,
         )
 
         Spacer(Modifier.height(8.dp))
@@ -143,8 +159,16 @@ private fun MetricChart(
     // 否则纵轴范围会一直停留在第一次（空列表）计算出的 0..1。
     val range = computeRange(
         values = values,
-        minSpan = if (metric == ChartMetric.CURRENT) 200f else 0.1f,
-        step = if (metric == ChartMetric.CURRENT) 100f else 0.05f,
+        minSpan = when (metric) {
+            ChartMetric.POWER -> 5f
+            ChartMetric.CURRENT -> 200f
+            ChartMetric.VOLTAGE -> 0.1f
+        },
+        step = when (metric) {
+            ChartMetric.POWER -> 5f
+            ChartMetric.CURRENT -> 100f
+            ChartMetric.VOLTAGE -> 0.05f
+        },
     )
 
     Row(Modifier.fillMaxWidth()) {
@@ -258,6 +282,7 @@ private fun computeRange(values: List<Float>, minSpan: Float, step: Float): Pair
 }
 
 private fun formatValue(metric: ChartMetric, value: Float): String = when (metric) {
+    ChartMetric.POWER -> String.format(Locale.US, "%.1f", value)
     ChartMetric.CURRENT -> String.format(Locale.US, "%.0f", value)
     ChartMetric.VOLTAGE -> String.format(Locale.US, "%.2f", value)
 }

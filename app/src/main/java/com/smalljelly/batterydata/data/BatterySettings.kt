@@ -53,6 +53,20 @@ class BatterySettings(context: Context) {
         prefs.edit().putBoolean(KEY_ISLAND_ENABLED, enabled).apply()
     }
 
+    /** 在线机型库地址（返回与内置 battery_models.json 同格式 JSON 的 URL）；null = 关闭，只用内置库 */
+    fun remoteModelDbUrl(): String? =
+        prefs.getString(KEY_REMOTE_MODEL_DB_URL, null)?.takeIf { it.isNotBlank() }
+
+    fun setRemoteModelDbUrl(url: String?) {
+        prefs.edit().apply {
+            if (url.isNullOrBlank()) {
+                remove(KEY_REMOTE_MODEL_DB_URL)
+            } else {
+                putString(KEY_REMOTE_MODEL_DB_URL, url.trim())
+            }
+        }.apply()
+    }
+
     private companion object {
         const val PREFS_NAME = "battery_settings"
         const val KEY_MANUAL_DESIGN_MAH = "manual_design_capacity_mah"
@@ -60,5 +74,6 @@ class BatterySettings(context: Context) {
         const val KEY_UPDATE_SOURCE = "update_source"
         const val KEY_MATERIAL_LEVEL = "material_level"
         const val KEY_ISLAND_ENABLED = "island_enabled"
+        const val KEY_REMOTE_MODEL_DB_URL = "remote_model_db_url"
     }
 }

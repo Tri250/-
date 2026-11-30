@@ -65,11 +65,26 @@ import com.smalljelly.batterydata.island.BatteryIslandHelper
 import com.smalljelly.batterydata.island.FluidCloudHelper
 import com.smalljelly.batterydata.shizuku.ShizukuManager
 import com.smalljelly.batterydata.data.BatterySettings
+import com.smalljelly.batterydata.data.BatteryRepository
 import com.smalljelly.batterydata.data.UpdateChecker
 import com.smalljelly.batterydata.ui.components.menuDropdownColors
+import com.smalljelly.batterydata.ui.components.capacityText
+import com.smalljelly.batterydata.ui.components.designSourceSuffix
 import java.io.File
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
+// 输入框用 miuix：NexioUI 的 TextField 没有 keyboardOptions，URL/数字键盘起不来
+import top.yukonga.miuix.kmp.basic.TextField
+import top.yukonga.miuix.kmp.basic.TextFieldDefaults
 import com.haooz.nexioui.button.Button
 import com.haooz.nexioui.button.ButtonDefaults
 import com.haooz.nexioui.card.Card
@@ -161,6 +176,10 @@ fun AboutScreen(onBack: () -> Unit, onOpenLogs: () -> Unit = {}) {
 
     // 更新源：自动（CDN 镜像 + GitHub 并行）/ 手动锁定其中一个
     val settings = remember { BatterySettings(context.applicationContext) }
+    // 当前识别结果的一次性快照：本页不挂采样流（首页的流一直在跑），配置机型库地址后
+    // 由 onSet 里的延迟刷新重新取
+    val repository = remember { BatteryRepository(context.applicationContext) }
+    var designSample by remember { mutableStateOf(repository.snapshot()) }
     var updateSource by remember {
         mutableStateOf(UpdateChecker.Source.fromStorage(settings.updateSource()))
     }
@@ -171,6 +190,9 @@ fun AboutScreen(onBack: () -> Unit, onOpenLogs: () -> Unit = {}) {
     // 右侧值胶囊的实测尺寸：作为下拉「收起态」的起点，面板从这颗胶囊长开
     var sourceChipSize by remember { mutableStateOf(IntSize.Zero) }
     var materialChipSize by remember { mutableStateOf(IntSize.Zero) }
+    // 在线机型库地址：内置库查不到的机型从网络机型库补充（null = 关闭）
+    var remoteDbUrl by remember { mutableStateOf(settings.remoteModelDbUrl()) }
+    var showRemoteDbDialog by remember { mutableStateOf(false) }
     // 胶囊文案的进出场过渡（NexioSchedule 同款）：面板自己会画一份「钉在锚点角」的文案，
     // 页面这份要在展开时**迅速淡出到 0 并伴随轻微模糊**（见各胶囊 graphicsLayer）——
     // 这样玻璃采样到的残留是「正在模糊淡出」的，而不是一团清晰鬼影，展开就不会闪一下。
@@ -603,6 +625,56 @@ fun AboutScreen(onBack: () -> Unit, onOpenLogs: () -> Unit = {}) {
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
+                            onClick = { showRemoteDbDialog = true },
+                        ),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        NexioText(
+                            text = "机型库在线更新",
+                            fontSize = 16.sp,
+                            color = colors.onSurfaceContainer,
+                        )
+                        NexioText(
+                            text = if (remoteDbUrl != null) {
+                                "内置库查不到的机型从网络机型库补充"
+                            } else {
+                                "内置库查不到的机型无兜底，可配置网络机型库"
+                            },
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                            color = colors.onSurfaceVariantSummary,
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    NexioText(
+                        text = if (remoteDbUrl != null) "已启用" else "关闭",
+                        fontSize = 14.sp,
+                        color = colors.onSurfaceVariantSummary,
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Icon(
+                        imageVector = NexioIcons.Basic.ArrowRight,
+                        contentDescription = null,
+                        modifier = Modifier.size(12.dp),
+                        tint = colors.onSurfaceVariantSummary,
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                cornerRadius = 20.dp,
+                insideMargin = PaddingValues(horizontal = 18.dp, vertical = 14.dp),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
                             onClick = onOpenLogs,
                         ),
                     verticalAlignment = Alignment.CenterVertically,
@@ -750,6 +822,27 @@ fun AboutScreen(onBack: () -> Unit, onOpenLogs: () -> Unit = {}) {
                     )
                 }
             },
+        )
+
+        // 在线机型库配置弹窗（面板玻璃同更新结果弹窗）
+        RemoteModelDbDialog(
+            show = showRemoteDbDialog,
+            currentUrl = remoteDbUrl,
+            currentDesign = capacityText(designSample.designCapacityMah) +
+                designSourceSuffix(designSample.designSource),
+            backdrop = backdrop,
+            onSet = { url ->
+                settings.setRemoteModelDbUrl(url)
+                remoteDbUrl = settings.remoteModelDbUrl()
+                showRemoteDbDialog = false
+                // 地址变化会让 Resolver 作废旧结果重新解析；首页采样流（1 秒/次）会先联网
+                // 拉到机型库并缓存，这里稍等一拍再刷新本页的「当前设计容量」展示
+                scope.launch {
+                    delay(1500)
+                    designSample = repository.snapshot()
+                }
+            },
+            onDismiss = { showRemoteDbDialog = false },
         )
     }
 }
@@ -999,6 +1092,92 @@ private fun formatSize(bytes: Long): String = when {
     bytes <= 0 -> "--"
     bytes < 1024 * 1024 -> "${bytes / 1024} KB"
     else -> String.format(java.util.Locale.US, "%.1f MB", bytes / 1048576.0)
+}
+
+/**
+ * 在线机型库配置弹窗：填一个返回内置库同格式 JSON 的 URL 即启用，
+ * 清空并确定即停用。保存后 Resolver 会在下一次采样（1 秒内）按新地址重新解析。
+ */
+@Composable
+private fun RemoteModelDbDialog(
+    show: Boolean,
+    currentUrl: String?,
+    currentDesign: String,
+    backdrop: GlassBackdrop?,
+    onSet: (String?) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = NexioTheme.colorScheme
+    val focusManager = LocalFocusManager.current
+    OverlayDialog(
+        show = show,
+        title = "机型库在线更新",
+        summary = "内置机型库查不到当前机型时，从网络机型库查官方标称容量（参考值）。\n" +
+            "填入返回与内置库同格式 JSON 的 URL：[{\"keys\":[\"机型名\"],\"capacity\":5000}]\n" +
+            "清空并确定即停用。当前设计容量：$currentDesign",
+        liquidGlassBackdrop = backdrop,
+        onDismissRequest = onDismiss,
+        renderInRootScaffold = true,
+    ) {
+        // 必须把整个 TextFieldValue（含 selection / composition）存在状态里：
+        // 每帧 new 一个只有 text 的值会把光标拽回末尾、清掉输入法组合区（倒着输入）
+        var field by remember(show) {
+            mutableStateOf(TextFieldValue(currentUrl.orEmpty()))
+        }
+        TextField(
+            value = field,
+            onValueChange = { value: TextFieldValue ->
+                if (value.text.length <= 300) {
+                    field = value
+                }
+            },
+            label = "机型库 JSON 地址（https://…，留空停用）",
+            singleLine = true,
+            colors = TextFieldDefaults.textFieldColors(
+                backgroundColor = colors.secondaryContainer,
+                labelColor = colors.onSurfaceVariantSummary,
+                borderColor = colors.primary,
+            ),
+            textStyle = TextStyle(
+                fontSize = 14.sp,
+                color = colors.onSurfaceContainer,
+            ),
+            cursorBrush = SolidColor(colors.primary),
+            keyboardOptions = KeyboardOptions(
+                keyboardType = KeyboardType.Uri,
+                imeAction = ImeAction.Done,
+            ),
+            keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
+        )
+        Spacer(Modifier.height(16.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (!currentUrl.isNullOrBlank()) {
+                FlatTextButton(
+                    text = "停用",
+                    modifier = Modifier.weight(1f),
+                    onClick = { onSet(null) },
+                )
+            }
+            FlatTextButton(
+                text = "取消",
+                modifier = Modifier.weight(1f),
+                onClick = onDismiss,
+            )
+            FlatTextButton(
+                text = "确定",
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.textButtonColorsPrimary(),
+                enabled = field.text.isBlank() ||
+                    field.text.startsWith("http://") ||
+                    field.text.startsWith("https://"),
+                onClick = { onSet(field.text.trim().takeIf { it.isNotBlank() }) },
+            )
+        }
+    }
 }
 
 /**
